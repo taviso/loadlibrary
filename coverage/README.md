@@ -157,16 +157,17 @@ Now you can load this file in IDA with `File->Script File...`.
 
 ## Limitations
 
-On some Linux kernels, Pin 4.4's 32-bit tool stops before the client starts
-with `INS_SyscallType: Unknown system call instruction`. The kernel setting
-`abi.vsyscall32` controls whether it maps the 32-bit vDSO into 32-bit processes:
-`1` enables it and `0` disables it. Disabling it allowed the x86 coverage run
-to complete. The x64 tool does not need it.
+On an AMD CPU running a 64-bit Linux kernel, Pin 4.4's 32-bit tool can stop
+before the client starts with `INS_SyscallType: Unknown system call instruction`.
+Linux selects a 32-bit `syscall` instruction in the vDSO's
+`__kernel_vsyscall` instead of `sysenter` on AMD CPUs (see the
+[Linux vDSO source](https://github.com/torvalds/linux/blob/master/arch/x86/entry/vdso/vdso32/system_call.S)).
+The kernel setting `abi.vsyscall32=1` maps this vDSO into 32-bit processes;
+`abi.vsyscall32=0` disables that mapping and avoids the Pin error. The x64
+tool does not need this workaround.
 
-Run the following from the repository root. The
-subshell saves the current setting and restores it when Pin finishes, even if
-the scan fails. The setting affects other 32-bit processes started in the VM
-while the scan runs.
+Run this from the repository root; the subshell restores the previous setting
+when Pin exits:
 
 ```
 (

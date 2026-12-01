@@ -6,6 +6,7 @@
 #include <search.h>
 #include <assert.h>
 #include <ctype.h>
+#include <limits.h>
 
 #include "winnt_types.h"
 #include "pe_linker.h"
@@ -17,6 +18,12 @@
 
 #define MB_ERR_INVALID_CHARS 8
 #define MB_PRECOMPOSED 1
+#define WC_ERR_INVALID_CHARS 0x80
+#define ERROR_INVALID_PARAMETER 87
+#define ERROR_INSUFFICIENT_BUFFER 122
+#define ERROR_NO_UNICODE_TRANSLATION 1113
+
+extern VOID WINAPI SetLastError(DWORD dwErrCode);
 
 STATIC int WINAPI MultiByteToWideChar(UINT CodePage,
                                       DWORD dwFlags,
@@ -72,39 +79,114 @@ STATIC int WINAPI MultiByteToWideChar(UINT CodePage,
 STATIC int WINAPI
 WideCharToMultiByte(UINT CodePage, DWORD dwFlags, PVOID lpWideCharStr, int cchWideChar, PVOID lpMultiByteStr,
                     int cbMultiByte, PVOID lpDefaultChar, PVOID lpUsedDefaultChar) {
-    char *ansi = NULL;
+    const WCHAR *source = lpWideCharStr;
+    uint8_t *destination = lpMultiByteStr;
+    size_t count;
+    size_t required = 0;
+    bool used_default = false;
+    int pass;
 
     DebugLog("%u, %#x, %p, %d, %p, %d, %p, %p", CodePage, dwFlags, lpWideCharStr, cchWideChar, lpMultiByteStr, cbMultiByte, lpDefaultChar, lpUsedDefaultChar);
 
-    if (cchWideChar != -1) {
-        // Add a nul terminator.
-        PVOID tmpStr = calloc(cchWideChar + 1, sizeof(USHORT));
-        memcpy(tmpStr, lpWideCharStr, cchWideChar);
-        ansi = CreateAnsiFromWide(tmpStr);
-        free(tmpStr);
-    } else {
-        ansi = CreateAnsiFromWide(lpWideCharStr);
-    }
-
-    // This really can happen
-    if (ansi == NULL) {
+    if (!source || cchWideChar == 0 || cchWideChar < -1 || cbMultiByte < 0 ||
+        (cbMultiByte != 0 && !destination) ||
+        (CodePage == 65001 &&
+         ((dwFlags & ~WC_ERR_INVALID_CHARS) != 0 || lpDefaultChar || lpUsedDefaultChar))) {
+        SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
 
-    DebugLog("cchWideChar == %d, Ansi: [%s]", cchWideChar, ansi);
-
-    if (lpMultiByteStr && strlen(ansi) < cbMultiByte) {
-        strcpy(lpMultiByteStr, ansi);
-        free(ansi);
-        return strlen(lpMultiByteStr) + 1;
-    } else if (!lpMultiByteStr && cbMultiByte == 0) {
-        int len = strlen(ansi) + 1;
-        free(ansi);
-        return len;
+    if (cchWideChar == -1) {
+        count = CountWideChars(source);
+        if (count >= INT_MAX) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        count++;
+    } else {
+        count = (size_t)cchWideChar;
     }
 
-    free(ansi);
-    return 0;
+    if (CodePage != 0 && CodePage != 65001)
+        DebugLog("Unsupported CodePage %u", CodePage);
+
+    // Measure first, then write only if the whole conversion fits. A positive
+    // cchWideChar includes embedded NULs and does not imply an extra terminator.
+    for (pass = 0; pass < (cbMultiByte == 0 ? 1 : 2); pass++) {
+        size_t output = 0;
+        size_t i;
+
+        for (i = 0; i < count; i++) {
+            uint32_t codepoint = source[i];
+            uint8_t bytes[4];
+            size_t byte_count;
+
+            if (codepoint >= 0xd800 && codepoint <= 0xdbff &&
+                i + 1 < count && source[i + 1] >= 0xdc00 &&
+                source[i + 1] <= 0xdfff) {
+                codepoint = 0x10000 + ((codepoint - 0xd800) << 10) +
+                            (source[++i] - 0xdc00);
+            } else if (codepoint >= 0xd800 && codepoint <= 0xdfff) {
+                if (CodePage == 65001 && (dwFlags & WC_ERR_INVALID_CHARS)) {
+                    SetLastError(ERROR_NO_UNICODE_TRANSLATION);
+                    return 0;
+                }
+                codepoint = 0xfffd;
+            }
+
+            if (CodePage == 65001) {
+                if (codepoint < 0x80) {
+                    bytes[0] = (uint8_t)codepoint;
+                    byte_count = 1;
+                } else if (codepoint < 0x800) {
+                    bytes[0] = 0xc0 | (codepoint >> 6);
+                    bytes[1] = 0x80 | (codepoint & 0x3f);
+                    byte_count = 2;
+                } else if (codepoint < 0x10000) {
+                    bytes[0] = 0xe0 | (codepoint >> 12);
+                    bytes[1] = 0x80 | ((codepoint >> 6) & 0x3f);
+                    bytes[2] = 0x80 | (codepoint & 0x3f);
+                    byte_count = 3;
+                } else {
+                    bytes[0] = 0xf0 | (codepoint >> 18);
+                    bytes[1] = 0x80 | ((codepoint >> 12) & 0x3f);
+                    bytes[2] = 0x80 | ((codepoint >> 6) & 0x3f);
+                    bytes[3] = 0x80 | (codepoint & 0x3f);
+                    byte_count = 4;
+                }
+            } else {
+                // Preserve the loader's single-byte approximation for ACP
+                // and other code pages until those mappings are implemented.
+                if (codepoint > 0xff) {
+                    bytes[0] = lpDefaultChar ? *(const uint8_t *)lpDefaultChar : '?';
+                    used_default = true;
+                } else {
+                    bytes[0] = (uint8_t)codepoint;
+                }
+                byte_count = 1;
+            }
+
+            if (output > INT_MAX - byte_count) {
+                SetLastError(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            if (pass != 0)
+                memcpy(destination + output, bytes, byte_count);
+            output += byte_count;
+        }
+
+        if (pass == 0) {
+            required = output;
+            if (cbMultiByte != 0 && required > (size_t)cbMultiByte) {
+                SetLastError(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+        }
+    }
+
+    if (lpUsedDefaultChar)
+        *(DWORD *)lpUsedDefaultChar = used_default;
+    return (int)required;
 }
 
 STATIC BOOL WINAPI GetStringTypeA(DWORD locale, DWORD dwInfoType, PUSHORT lpSrcStr, int cchSrc, PUSHORT lpCharType) {
