@@ -181,7 +181,9 @@ when Pin exits:
 
 ## Notes
 
-* The pintool only starts collecting coverage data once you've called `InstrumentationCallback()`.
+* The pintool instruments engine traces after `InstrumentationRegisterImage()` and
+  starts recording their execution after `InstrumentationCallback()`. The client
+  calls these before engine boot and before the first scan, respectively.
 * You can blacklist blocks you don't want instrumented by listing them in `blacklist.h`.
 
 ## License

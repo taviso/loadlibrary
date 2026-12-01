@@ -120,7 +120,13 @@ static PWCHAR MPENGINE_CALL GetStreamName(PVOID this)
     return L"input";
 }
 
-// These are available for pintool.
+// These markers are used by the coverage pintool.
+BOOL __noinline InstrumentationRegisterImage(PVOID ImageStart, SIZE_T ImageSize)
+{
+    asm volatile ("nop");
+    return TRUE;
+}
+
 BOOL __noinline InstrumentationCallback(PVOID ImageStart, SIZE_T ImageSize)
 {
     // Prevent the call from being optimized away.
@@ -187,6 +193,9 @@ int main(int argc, char **argv, char **envp)
         pe_unload_library(image);
         return 1;
     }
+
+    // Let Pin instrument engine code before DllMain and engine boot execute it.
+    InstrumentationRegisterImage(image.image, image.size);
 
     // Fetch the headers to get base offsets.
     DosHeader   = (PIMAGE_DOS_HEADER) image.image;
@@ -289,7 +298,7 @@ int main(int argc, char **argv, char **envp)
     ScanDescriptor.GetSize       = GetStreamSize;
     ScanDescriptor.GetName       = GetStreamName;
 
-    // Enable Instrumentation.
+    // Record coverage only for scans, after boot has finished.
     InstrumentationCallback(image.image, image.size);
 
     for (int i = FirstFile; i < argc; ++i) {

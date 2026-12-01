@@ -16,6 +16,12 @@
 #endif
 
 static tree_t *blocks;
+static int recording_enabled;
+
+void instrument_enable_recording(void)
+{
+    __atomic_store_n(&recording_enabled, 1, __ATOMIC_RELAXED);
+}
 
 typedef struct {
     uintptr_t address;      // Address of block
@@ -38,6 +44,9 @@ static void __attribute__((constructor)) init_blocks(void)
 
 void PIN_FAST_ANALYSIS_CALL instrument_basic_block(uintptr_t address, uint32_t size)
 {
+    if (!__atomic_load_n(&recording_enabled, __ATOMIC_RELAXED))
+        return;
+
     void **data;
 
     execution_record_t *record, block = {

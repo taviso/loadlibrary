@@ -37,7 +37,7 @@ VOID SetImageParameters(ADDRINT ImageStart, ADDRINT ImageSize)
     TraceImageSize = ImageSize;
 }
 
-// Pin calls this function every time a new basic block is encountered
+// Pin calls this when translating a trace
 VOID trace(TRACE trace, VOID *ptr)
 {
     if (!TraceImageStart)
@@ -45,7 +45,7 @@ VOID trace(TRACE trace, VOID *ptr)
 
     // Visit every basic block  in the trace
     for (BBL bbl = TRACE_BblHead(trace); BBL_Valid(bbl); bbl = BBL_Next(bbl)) {
-        if (BBL_Address(bbl) < TraceImageStart || BBL_Address(bbl) > TraceImageStart + TraceImageSize)
+        if (BBL_Address(bbl) < TraceImageStart || BBL_Address(bbl) >= TraceImageStart + TraceImageSize)
             continue;
 
         // Check if this block is in our blacklist...
@@ -68,13 +68,22 @@ VOID trace(TRACE trace, VOID *ptr)
 
 VOID loadimage(IMG img, VOID *ptr)
 {
+    RTN RegisterImage = RTN_FindByName(img, "InstrumentationRegisterImage");
+
+    if (RTN_Valid(RegisterImage)) {
+        RTN_Open(RegisterImage);
+        RTN_InsertCall(RegisterImage, IPOINT_BEFORE, (AFUNPTR) SetImageParameters,
+                IARG_FUNCARG_ENTRYPOINT_VALUE, 0,
+                IARG_FUNCARG_ENTRYPOINT_VALUE, 1,
+                IARG_END);
+        RTN_Close(RegisterImage);
+    }
+
     RTN Callback = RTN_FindByName(img, "InstrumentationCallback");
 
     if (RTN_Valid(Callback)) {
         RTN_Open(Callback);
-        RTN_InsertCall(Callback, IPOINT_BEFORE, (AFUNPTR) SetImageParameters,
-                IARG_FUNCARG_ENTRYPOINT_VALUE, 0,
-                IARG_FUNCARG_ENTRYPOINT_VALUE, 1,
+        RTN_InsertCall(Callback, IPOINT_BEFORE, (AFUNPTR) instrument_enable_recording,
                 IARG_END);
         RTN_Close(Callback);
     }

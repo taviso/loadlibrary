@@ -2,6 +2,7 @@
 #define __INSTRUMENT_H
 #include <stdint.h>
 void instrument_basic_block(uintptr_t address, uint32_t size);
+void instrument_enable_recording(void);
 
 void instrument_repz_cmps_pre(uintptr_t address, uintptr_t count, uint32_t width);
 void instrument_repz_cmps_post(uintptr_t address, uintptr_t count, uint32_t width);
