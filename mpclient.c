@@ -55,10 +55,12 @@
 #define ENGINE_DLL "engine/x64/mpengine.dll"
 #define ENGINE_MAP "engine/x64/mpengine.map"
 #define SIGNATURE_DIR L"engine\\x64"
+#define MAP_SYMBOL_ARCH "--64"
 #else
 #define ENGINE_DLL "engine/mpengine.dll"
 #define ENGINE_MAP "engine/mpengine.map"
 #define SIGNATURE_DIR L"engine"
+#define MAP_SYMBOL_ARCH "--32"
 #endif
 
 // Any usage limits to prevent bugs disrupting system.
@@ -209,16 +211,24 @@ int main(int argc, char **argv, char **envp)
     } else {
         // Calculate the commands needed to get export and map symbols visible in gdb.
         if (IsGdbPresent()) {
-            LogMessage("GDB: add-symbol-file %s %#x+%#x",
+            LogMessage("GDB: add-symbol-file %s %p+%#x",
                        image.name,
-                       image.image,
+                       (void *)image.image,
                        PeHeader->OptionalHeader.BaseOfCode);
-            LogMessage("GDB: shell bash genmapsym.sh %#x+%#x symbols_%d.o < %s",
-                       image.image,
+            LogMessage("GDB: shell bash genmapsym.sh %p+%#x symbols_%d.o %s < %s",
+                       (void *)image.image,
                        PeHeader->OptionalHeader.BaseOfCode,
                        getpid(),
+                       MAP_SYMBOL_ARCH,
                        ENGINE_MAP);
+#ifdef __x86_64__
+            LogMessage("GDB: add-symbol-file symbols_%d.o %p+%#x",
+                       getpid(),
+                       (void *)image.image,
+                       PeHeader->OptionalHeader.BaseOfCode);
+#else
             LogMessage("GDB: add-symbol-file symbols_%d.o 0", getpid());
+#endif
             __debugbreak();
         }
     }

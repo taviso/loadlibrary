@@ -19,12 +19,34 @@
 # Yes, this is insane. However, it actually works.
 #
 
-awk -v base="$1" '
+arch="${3:---32}"
+case "$arch" in
+    --32|--64) ;;
+    *) printf 'Usage: %s <image-base+text-rva> <output.o> [--32|--64] < input.map\n' "$0" >&2; exit 2 ;;
+esac
+
+if [[ "$arch" == --64 ]]; then
+    as_args=(-o "$2" -W --64)
+else
+    as_args=(-o "$2" -gstabs+ -W --32)
+fi
+
+awk -v base="$1" -v arch="$arch" '
     BEGIN {
+        if (arch == "--64") {
+            print ".text"
+            print ".byte 0"
+        }
         print ".macro symbol name, address"
-        print ".set \\name, \\address"
-        print ".func \\name"
-        print ".endfunc"
+        if (arch == "--64") {
+            print ".globl \\name"
+            print ".set \\name, .text + \\address"
+            print ".type \\name, @function"
+        } else {
+            print ".set \\name, \\address"
+            print ".func \\name"
+            print ".endfunc"
+        }
         print ".endm"
     }
 
@@ -42,6 +64,9 @@ awk -v base="$1" '
         if (++seen[name] > 1)
             name = name "_" seen[name]
 
-        printf "symbol %s,%s+0x%s\n", name, base, address[2]
+        if (arch == "--64")
+            printf "symbol %s,0x%s\n", name, address[2]
+        else
+            printf "symbol %s,%s+0x%s\n", name, base, address[2]
     }
-' | as -o "$2" -gstabs+ -W --32
+' | as "${as_args[@]}"

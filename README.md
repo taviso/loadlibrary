@@ -246,6 +246,15 @@ Reading symbols from symbols_19009.o...done.
 $1 = {void (void)} 0xf6feb842 <as3_parsemetadata_swf_vars_t>
 ```
 
+For x64, follow the commands printed by `mpclient_x64`. The generated ELF64
+symbol file must be loaded at the DLL's runtime `.text` address rather than
+address zero. For example, if the DLL is mapped at `0x180000000`:
+
+```
+(gdb) shell bash genmapsym.sh 0x180000000+0x1000 symbols.o --64 < engine/x64/mpengine.map
+(gdb) add-symbol-file symbols.o 0x180000000+0x1000
+```
+
 Then you can continue, and it will run as normal.
 
 ```
