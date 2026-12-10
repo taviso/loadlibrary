@@ -268,11 +268,24 @@ static HANDLE WINAPI FindFirstFileW(PWCHAR lpFileName, PVOID lpFindFileData) {
     return INVALID_HANDLE_VALUE;
 }
 
-static DWORD WINAPI GetCurrentDirectoryW(DWORD BufferLength, LPWSTR Buffer) 
+static DWORD WINAPI GetCurrentDirectoryW(DWORD BufferLength, LPWSTR Buffer)
 {
+    static const uint16_t kCurrentDirectory[] = L"C:\\Windows\\System32";
+    size_t length = CountWideChars(kCurrentDirectory);
+
     DebugLog("");
-    Buffer = L"C:\\Windows\\System32";
-    return wcslen(Buffer);
+
+    /* The old code assigned the path to its local copy of the output
+     * pointer, so nothing was ever written anywhere; wcslen also expects
+     * 4 byte wchar_t while this build uses 2 byte WCHARs, so it scanned
+     * past the end of the literal. On success the terminating NUL is
+     * copied and the length without it returned; an undersized buffer
+     * yields the required size including the terminator and no copy. */
+    if (BufferLength < length + 1)
+        return length + 1;
+
+    memcpy(Buffer, kCurrentDirectory, (length + 1) * sizeof(uint16_t));
+    return length;
 }
 
 static DWORD WINAPI NtOpenSymbolicLinkObject(PHANDLE LinkHandle, DWORD DesiredAccess, PVOID ObjectAttributes)

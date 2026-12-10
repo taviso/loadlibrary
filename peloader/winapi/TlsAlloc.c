@@ -90,7 +90,9 @@ static PVOID WINAPI FlsGetValue(DWORD dwFlsIndex) {
 static BOOL WINAPI FlsFree(DWORD dwFlsIndex) {
     DebugLog("%#x", dwFlsIndex);
 
-    if (FlsCallbacks[dwFlsIndex]) {
+    /* The index comes straight from the caller; probe the callback table
+     * only when it is in range. */
+    if (dwFlsIndex < ARRAY_SIZE(FlsCallbacks) && FlsCallbacks[dwFlsIndex]) {
         FlsCallbacks[dwFlsIndex]((PVOID) (TlsGetValue(dwFlsIndex)));
     }
 

@@ -43,22 +43,31 @@ DWORD WINAPI GetLongPathNameA(LPCSTR lpszShortPath,
                               LPSTR lpszLongPath,
                               DWORD cchBuffer) {
     // For now we just return the 8.3 format path as the long path
-    if (cchBuffer > strlen(lpszShortPath)) {
-        memcpy(lpszLongPath, lpszShortPath, sizeof(lpszShortPath));
-    }
+    size_t length = strlen(lpszShortPath);
 
-    return strlen(lpszShortPath);
+    /* sizeof(lpszShortPath) is the size of the pointer, not the string,
+     * and the caller relies on the required size coming back when the
+     * buffer does not fit: nothing may be copied in that case. */
+    if (cchBuffer <= length)
+        return length + 1;
+
+    memcpy(lpszLongPath, lpszShortPath, length + 1);
+    return length;
 }
 
 DWORD WINAPI GetLongPathNameW(LPCWSTR lpszShortPath,
                               LPWSTR lpszLongPath,
                               DWORD cchBuffer) {
     // For now we just return the 8.3 format path as the long path
-    if (cchBuffer > CountWideChars(lpszShortPath)) {
-        memcpy(lpszLongPath, lpszShortPath, CountWideChars(lpszShortPath) * sizeof(WCHAR));
-    }
+    size_t length = CountWideChars(lpszShortPath);
 
-    return CountWideChars(lpszShortPath);
+    /* The copy missed the terminating NUL and undersized buffers must
+     * report the required size without copying anything. */
+    if (cchBuffer <= length)
+        return length + 1;
+
+    memcpy(lpszLongPath, lpszShortPath, (length + 1) * sizeof(WCHAR));
+    return length;
 }
 
 DECLARE_CRT_EXPORT("GetTempPathW", GetTempPathW);
