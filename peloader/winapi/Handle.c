@@ -19,8 +19,10 @@ DuplicateHandle(HANDLE hSourceProcessHandle, HANDLE hSourceHandle, HANDLE hTarge
                 DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwOptions) {
     DebugLog("%p, %p, %p, %p, %#x, %u, %#x", hSourceProcessHandle, hSourceHandle, hTargetProcessHandle, lpTargetHandle, dwDesiredAccess, bInheritHandle, dwOptions);
 
-    // lol i dunno
-    *lpTargetHandle = hSourceProcessHandle;
+    /* The emulation does not track per-object state, but the duplicated
+     * handle must at least refer to the object being duplicated, not to
+     * the process pseudo-handle. */
+    *lpTargetHandle = hSourceHandle;
     return TRUE;
 }
 

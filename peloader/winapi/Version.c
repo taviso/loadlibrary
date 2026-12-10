@@ -57,11 +57,19 @@ static DWORD WINAPI RtlGetVersion(PRTL_OSVERSIONINFOEXW lpVersionInformation) {
 }
 
 #define PROCESSOR_ARCHITECTURE_INTEL 0
+#define PROCESSOR_ARCHITECTURE_AMD64 9
 
 static VOID WINAPI GetSystemInfo(LPSYSTEM_INFO lpSystemInfo) {
     DebugLog("%p", lpSystemInfo);
 
+    /* The rest of the structure was left uninitialized, and x64 builds
+     * still reported the x86 architecture. */
+    memset(lpSystemInfo, 0, sizeof *lpSystemInfo);
+#ifdef __x86_64__
+    lpSystemInfo->wProcessorArchitecture = PROCESSOR_ARCHITECTURE_AMD64;
+#else
     lpSystemInfo->wProcessorArchitecture = PROCESSOR_ARCHITECTURE_INTEL;
+#endif
     lpSystemInfo->dwPageSize = 0x1000;
 }
 

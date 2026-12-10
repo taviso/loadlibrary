@@ -77,11 +77,25 @@ static HANDLE WINAPI GetModuleHandleW(PVOID lpModuleName) {
 }
 
 static DWORD WINAPI GetModuleFileNameA(HANDLE hModule, PCHAR lpFilename, DWORD nSize) {
+    static const char kModuleName[] = "C:\\dummy\\fakename.exe";
+    size_t length = strlen(kModuleName);
+
     DebugLog("%p, %p, %u", hModule, lpFilename, nSize);
 
-    strncpy(lpFilename, "C:\\dummy\\fakename.exe", nSize);
+    /* With nSize zero nothing may be read or written; the old code still
+     * ran strlen() over the caller's uninitialized buffer. A truncated
+     * result is terminated at the end of the buffer. */
+    if (nSize == 0)
+        return 0;
 
-    return strlen(lpFilename);
+    if (nSize <= length) {
+        memcpy(lpFilename, kModuleName, nSize - 1);
+        lpFilename[nSize - 1] = '\0';
+        return nSize;
+    }
+
+    memcpy(lpFilename, kModuleName, length + 1);
+    return length;
 }
 
 static DWORD WINAPI GetModuleFileNameW(HANDLE hModule, PWCHAR lpFilename, DWORD nSize) {

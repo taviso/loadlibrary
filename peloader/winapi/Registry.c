@@ -212,6 +212,14 @@ RegCreateKeyExW(HANDLE hKey, PVOID lpSubKey, DWORD Reserved, PVOID lpClass, DWOR
             lpSecurityAttributes,
             phkResult,
             lpdwDisposition);
+
+    /* Writes are discarded, but a success result must still yield a valid
+     * handle for the caller to use and close. */
+    if (!phkResult)
+        return 87; /* ERROR_INVALID_PARAMETER */
+    *(PHANDLE)phkResult = (HANDLE) 'REGC';
+    if (lpdwDisposition)
+        *lpdwDisposition = 1; /* REG_CREATED_NEW_KEY */
     return 0;
 }
 
@@ -237,17 +245,34 @@ STATIC DWORD WINAPI RegGetValueA(
   LPDWORD pcbData
 ){
     DebugLog(lpValue);
-    if (pvData != NULL && !strcmp(lpValue, "CurrentVersion") && *pcbData >= 4){
-        strcpy(pvData, "6.3");
-        *pcbData=4;
-        return 0;
+
+    /* The reported sizes are byte counts including the terminating null,
+     * and the buffer must hold the terminator before anything is copied;
+     * strcpy() of an exactly sized buffer otherwise writes the null one
+     * byte past its end. A NULL data pointer is a size query. */
+    if (!strcmp(lpValue, "CurrentVersion")) {
+        if (!pvData) {
+            *pcbData = 4;
+            return 0;
+        }
+        if (*pcbData >= 4) {
+            strcpy(pvData, "6.3");
+            *pcbData = 4;
+            return 0;
+        }
     }
     char* prod_name="Windows Server 2022 Standard";
-    size_t prod_name_len=strlen(prod_name);
-    if (pvData != NULL && !strcmp(lpValue, "ProductName") && *pcbData >= prod_name_len){
-        strcpy(pvData, prod_name);
-        *pcbData=prod_name_len;
-        return 0;
+    size_t prod_name_len=strlen(prod_name) + 1;
+    if (!strcmp(lpValue, "ProductName")) {
+        if (!pvData) {
+            *pcbData = prod_name_len;
+            return 0;
+        }
+        if (*pcbData >= prod_name_len) {
+            strcpy(pvData, prod_name);
+            *pcbData = prod_name_len;
+            return 0;
+        }
     }
 
     return 1;
