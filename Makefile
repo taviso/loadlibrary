@@ -38,12 +38,14 @@ coverage:
 	+$(MAKE) -C coverage BUILD_DIR=$(abspath $(BUILD_DIR)) all
 debug:
 	$(MAKE) BUILD_DIR=$(BUILD_DIR)/debug BUILD_MODE=debug all
-check: $(BUILD_DIR)/x86/tests/mpengine_layout $(BUILD_DIR)/x64/tests/mpengine_layout $(BUILD_DIR)/x64/tests/hook_x64 $(BUILD_DIR)/x86/tests/map_exports $(BUILD_DIR)/x64/tests/map_exports
+check: $(BUILD_DIR)/x86/tests/mpengine_layout $(BUILD_DIR)/x64/tests/mpengine_layout $(BUILD_DIR)/x64/tests/hook_x64 $(BUILD_DIR)/x86/tests/map_exports $(BUILD_DIR)/x64/tests/map_exports $(BUILD_DIR)/x86/tests/win32apis $(BUILD_DIR)/x64/tests/win32apis
 	$(BUILD_DIR)/x86/tests/mpengine_layout
 	$(BUILD_DIR)/x64/tests/mpengine_layout
 	$(BUILD_DIR)/x64/tests/hook_x64
 	$(BUILD_DIR)/x86/tests/map_exports
 	$(BUILD_DIR)/x64/tests/map_exports
+	$(BUILD_DIR)/x86/tests/win32apis
+	$(BUILD_DIR)/x64/tests/win32apis
 mpclient: $(BUILD_DIR)/x86/mpclient
 mpclient_x64: $(BUILD_DIR)/x64/mpclient_x64
 peloader: $(BUILD_DIR)/x86/libpeloader.a
@@ -64,7 +66,8 @@ $(BUILD_DIR)/x86/mpclient.o $(BUILD_DIR)/x86/log/log.o \
 $(BUILD_DIR)/x64/mpclient.o $(BUILD_DIR)/x64/log/log.o \
 $(BUILD_DIR)/x86/tests/mpengine_layout.o $(BUILD_DIR)/x64/tests/mpengine_layout.o \
 $(BUILD_DIR)/x64/tests/hook_x64.o $(BUILD_DIR)/x86/tests/map_exports.o \
-$(BUILD_DIR)/x64/tests/map_exports.o: Makefile
+$(BUILD_DIR)/x64/tests/map_exports.o $(BUILD_DIR)/x86/tests/win32apis.o \
+$(BUILD_DIR)/x64/tests/win32apis.o: Makefile
 
 $(BUILD_DIR)/x86/tests/mpengine_layout: $(BUILD_DIR)/x86/tests/mpengine_layout.o
 	$(CC) -m32 -o $@ $^
@@ -77,6 +80,16 @@ $(BUILD_DIR)/x86/tests/map_exports: $(BUILD_DIR)/x86/tests/map_exports.o $(BUILD
 
 $(BUILD_DIR)/x64/tests/map_exports: $(BUILD_DIR)/x64/tests/map_exports.o $(BUILD_DIR)/x64/peloader/extra.o
 	$(CC) -m64 -o $@ $^
+
+WIN32APIS_OBJECTS = tests/win32apis.o peloader/winapi/Strings.o \
+                    peloader/winapi/GetLastError.o peloader/crt.o \
+                    peloader/winstrings.o log/log.o
+
+$(BUILD_DIR)/x86/tests/win32apis: $(patsubst %,$(BUILD_DIR)/x86/%,$(WIN32APIS_OBJECTS))
+	$(CC) -m32 -o $@ $^ $(LDLIBS)
+
+$(BUILD_DIR)/x64/tests/win32apis: $(patsubst %,$(BUILD_DIR)/x64/%,$(WIN32APIS_OBJECTS))
+	$(CC) -m64 -o $@ $^ $(LDLIBS)
 
 $(DISASM_OBJECTS): CPPFLAGS += -DHAVE_CONFIG_H -Iintercept/libdisasm
 $(DISASM_OBJECTS): CFLAGS += -w
