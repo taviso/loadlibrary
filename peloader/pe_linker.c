@@ -56,7 +56,8 @@ static bool image_is_linked;
 PKUSER_SHARED_DATA SharedUserData;
 
 #define DRIVER_NAME "pelinker"
-#define RVA2VA(image, rva, type) (type)(ULONG_PTR)((void *)image + rva)
+#define RVA2VA(image, rva, type) \
+    (type)(ULONG_PTR)((char *)(image) + (ULONG_PTR)(rva))
 
 //#define DBGLINKER(fmt, ...) printf("%s (%s:%d): " fmt "\n",     \
 //                                   DRIVER_NAME, __func__,               \
@@ -106,6 +107,37 @@ static RTL_BITMAP TlsBitmap = {
 
 struct hsearch_data extraexports;
 struct hsearch_data crtexports;
+
+/* True when len bytes starting at ptr lie inside the image of image_size
+ * bytes starting at image. All inputs come from the untrusted PE file, so
+ * the arithmetic is done in wide types. */
+static bool image_contains(const void *image, size_t image_size,
+                           const void *ptr, size_t len)
+{
+        uintptr_t base = (uintptr_t) image;
+        uintptr_t offset = (uintptr_t) ptr - base;
+
+        if ((uintptr_t) ptr < base)
+                return false;
+        return offset <= image_size && len <= image_size - offset;
+}
+
+/* Length of a NUL terminated string that must terminate inside the image,
+ * or -1 when it does not. memchr never scans past the end of the mapping. */
+static long image_string_length(const void *image, size_t image_size,
+                                const char *s)
+{
+        uintptr_t base = (uintptr_t) image;
+        uintptr_t offset = (uintptr_t) s - base;
+        const char *end;
+
+        if ((uintptr_t) s < base || offset >= image_size)
+                return -1;
+        end = memchr(s, 0, image_size - offset);
+        if (!end)
+                return -1;
+        return end - s;
+}
 
 void __destructor clearexports(void)
 {
@@ -265,7 +297,7 @@ static void WINAPI unknown_symbol_stub(void)
         abort();
 }
 
-int import(void *image, IMAGE_IMPORT_DESCRIPTOR *dirent, char *dll)
+int import(void *image, size_t image_size, IMAGE_IMPORT_DESCRIPTOR *dirent, char *dll)
 {
         ULONG_PTR *lookup_tbl, *address_tbl;
         char *symname = NULL;
@@ -273,10 +305,28 @@ int import(void *image, IMAGE_IMPORT_DESCRIPTOR *dirent, char *dll)
         int ret = 0;
         generic_func adr;
 
-        lookup_tbl = RVA2VA(image, dirent->u.OriginalFirstThunk, ULONG_PTR *);
+        /* Some linkers leave OriginalFirstThunk zero; the loader must use
+         * FirstThunk (which initially holds the same thunk data) instead. */
+        lookup_tbl = RVA2VA(image,
+                            dirent->u.OriginalFirstThunk
+                                    ? dirent->u.OriginalFirstThunk
+                                    : dirent->FirstThunk,
+                            ULONG_PTR *);
         address_tbl = RVA2VA(image, dirent->FirstThunk, ULONG_PTR *);
 
-        for (i = 0; lookup_tbl[i]; i++) {
+        /* The thunk tables are scanned until a zero entry, so every single
+         * read and write must be kept inside the image; a corrupt table
+         * would otherwise walk the loader across the whole address space. */
+        for (i = 0; ; i++) {
+                if (!image_contains(image, image_size, &lookup_tbl[i],
+                                    sizeof(ULONG_PTR)) ||
+                    !image_contains(image, image_size, &address_tbl[i],
+                                    sizeof(ULONG_PTR))) {
+                        ERROR("import thunk table outside image");
+                        return -EINVAL;
+                }
+                if (!lookup_tbl[i])
+                        break;
                 if (IMAGE_SNAP_BY_ORDINAL(lookup_tbl[i])) {
                         ERROR("ordinal import not supported: %llu", (uint64_t)lookup_tbl[i]);
                         address_tbl[i] = (ULONG_PTR) ordinal_import_stub;
@@ -284,6 +334,10 @@ int import(void *image, IMAGE_IMPORT_DESCRIPTOR *dirent, char *dll)
                 }
                 else {
                         symname = RVA2VA(image, ((lookup_tbl[i] & ~IMAGE_ORDINAL_FLAG) + 2), char *);
+                }
+                if (image_string_length(image, image_size, symname) < 0) {
+                        ERROR("import name outside image");
+                        return -EINVAL;
                 }
                 if (get_export(symname, &adr) < 0) {
                         ERROR("unknown symbol: %s:%s", dll, symname);
@@ -307,6 +361,8 @@ int read_exports(struct pe_image *pe)
         uint16_t *ordinal_table;
         PIMAGE_OPTIONAL_HEADER opt_hdr;
         IMAGE_DATA_DIRECTORY *export_data_dir;
+        uint64_t image_size = pe->size;
+        uint64_t dir_end;
 
         opt_hdr = &pe->nt_hdr->OptionalHeader;
         export_data_dir =
@@ -317,9 +373,36 @@ int read_exports(struct pe_image *pe)
                 return 0;
         }
 
+        /* The export directory, the tables it points to and the strings
+         * behind those tables are all read from the image, so every one of
+         * them has to be inside it before the first access. */
+        dir_end = (uint64_t) export_data_dir->VirtualAddress +
+                  export_data_dir->Size;
+        if (dir_end > image_size ||
+            dir_end < export_data_dir->VirtualAddress ||
+            export_data_dir->Size < sizeof(IMAGE_EXPORT_DIRECTORY)) {
+                ERROR("export directory outside image");
+                return -EINVAL;
+        }
+
         export_dir_table =
                 RVA2VA(pe->image, export_data_dir->VirtualAddress,
                        IMAGE_EXPORT_DIRECTORY *);
+
+        /* Validate the three table extents with wide arithmetic; the counts
+         * are attacker controlled and the multiplication could overflow. */
+        if ((uint64_t) export_dir_table->AddressOfNames +
+            (uint64_t) export_dir_table->NumberOfNames * sizeof(uint32_t) >
+                image_size ||
+            (uint64_t) export_dir_table->AddressOfNameOrdinals +
+            (uint64_t) export_dir_table->NumberOfNames * sizeof(uint16_t) >
+                image_size ||
+            (uint64_t) export_dir_table->AddressOfFunctions +
+            (uint64_t) export_dir_table->NumberOfFunctions * sizeof(uint32_t) >
+                image_size) {
+                ERROR("export tables outside image");
+                return -EINVAL;
+        }
 
         name_table = (unsigned int *)(pe->image +
                                       export_dir_table->AddressOfNames);
@@ -330,7 +413,26 @@ int read_exports(struct pe_image *pe)
         num_pe_exports = 0;
 
         for (i = 0; i < export_dir_table->NumberOfNames; i++) {
-                uint32_t address = ((uint32_t *) (pe->image + export_dir_table->AddressOfFunctions))[*ordinal_table];
+                uint32_t address;
+                uint32_t name_rva = *name_table;
+
+                /* The ordinal indexes the function table, so it must be in
+                 * range before it is used. */
+                if (*ordinal_table >= export_dir_table->NumberOfFunctions) {
+                        ERROR("export ordinal outside function table");
+                        goto error;
+                }
+                address = ((uint32_t *) (pe->image + export_dir_table->AddressOfFunctions))[*ordinal_table];
+
+                if (image_string_length(pe->image, image_size,
+                                        pe->image + name_rva) < 0) {
+                        ERROR("export name outside image");
+                        goto error;
+                }
+                if (address >= image_size) {
+                        ERROR("export address outside image");
+                        goto error;
+                }
 
                 if (export_data_dir->VirtualAddress <= address ||
                     address >= (export_data_dir->VirtualAddress +
@@ -351,6 +453,12 @@ int read_exports(struct pe_image *pe)
                 ordinal_table++;
         }
         return 0;
+
+error:
+        free(pe_exports);
+        pe_exports = NULL;
+        num_pe_exports = 0;
+        return -EINVAL;
 }
 
 int fixup_imports(void *image, IMAGE_NT_HEADERS *nt_hdr)
@@ -361,18 +469,51 @@ int fixup_imports(void *image, IMAGE_NT_HEADERS *nt_hdr)
         IMAGE_IMPORT_DESCRIPTOR *dirent;
         IMAGE_DATA_DIRECTORY *import_data_dir;
         PIMAGE_OPTIONAL_HEADER opt_hdr;
+        size_t image_size;
+        uint64_t imports_end;
 
         opt_hdr = &nt_hdr->OptionalHeader;
+        image_size = opt_hdr->SizeOfImage;
         import_data_dir =
                 &opt_hdr->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+
+        if (import_data_dir->VirtualAddress == 0)
+                return 0;
+
+        /* The descriptor array is terminated by a zeroed entry, so every
+         * descriptor read must stay inside the image. */
+        imports_end = (uint64_t) import_data_dir->VirtualAddress +
+                      import_data_dir->Size;
+        if (imports_end > image_size ||
+            imports_end < import_data_dir->VirtualAddress) {
+                ERROR("import directory outside image");
+                return -EINVAL;
+        }
+
         dirent = RVA2VA(image, import_data_dir->VirtualAddress,
                         IMAGE_IMPORT_DESCRIPTOR *);
 
-        for (i = 0; dirent[i].Name; i++) {
-                name = RVA2VA(image, dirent[i].Name, char*);
+        for (i = 0; ; i++) {
+                uint32_t name_rva;
+
+                if (!image_contains(image, image_size, &dirent[i],
+                                    sizeof(IMAGE_IMPORT_DESCRIPTOR))) {
+                        ERROR("import descriptor table outside image");
+                        return -EINVAL;
+                }
+                if (!dirent[i].Name)
+                        break;
+                name_rva = dirent[i].Name;
+                name = RVA2VA(image, name_rva, char*);
+                if (image_string_length(image, image_size, name) < 0) {
+                        ERROR("import dll name outside image");
+                        return -EINVAL;
+                }
 
                 DBGLINKER("imports from dll: %s", name);
-                ret += import(image, &dirent[i], name);
+                ret = import(image, image_size, &dirent[i], name);
+                if (ret)
+                        return ret;
         }
         return ret;
 }
@@ -384,13 +525,27 @@ static int fixup_reloc(void *image, IMAGE_NT_HEADERS *nt_hdr)
         IMAGE_BASE_RELOCATION *fixup_block;
         IMAGE_DATA_DIRECTORY *base_reloc_data_dir;
         PIMAGE_OPTIONAL_HEADER opt_hdr;
+        uint64_t image_size;
+        uint64_t reloc_end;
+        uintptr_t remaining;
 
         opt_hdr = &nt_hdr->OptionalHeader;
         base = opt_hdr->ImageBase;
+        image_size = opt_hdr->SizeOfImage;
         base_reloc_data_dir =
                 &opt_hdr->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         if (base_reloc_data_dir->Size == 0)
                 return 0;
+
+        /* The relocation directory itself must be inside the image before
+         * any block header is read. */
+        reloc_end = (uint64_t) base_reloc_data_dir->VirtualAddress +
+                    base_reloc_data_dir->Size;
+        if (reloc_end > image_size ||
+            reloc_end < base_reloc_data_dir->VirtualAddress) {
+                ERROR("relocation directory outside image");
+                return -EINVAL;
+        }
 
         fixup_block = RVA2VA(image, base_reloc_data_dir->VirtualAddress,
                              IMAGE_BASE_RELOCATION *);
@@ -398,9 +553,20 @@ static int fixup_reloc(void *image, IMAGE_NT_HEADERS *nt_hdr)
         DBGLINKER("fixup_block info: %x %d",
                   fixup_block->VirtualAddress, fixup_block->SizeOfBlock);
 
-        while (fixup_block->SizeOfBlock) {
+        remaining = base_reloc_data_dir->Size;
+
+        while (remaining >= sizeof(IMAGE_BASE_RELOCATION) &&
+               fixup_block->SizeOfBlock) {
                 int i;
                 WORD fixup, offset;
+
+                /* Every block must fit into the remaining directory before
+                 * its entries are read. */
+                if (fixup_block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
+                    fixup_block->SizeOfBlock > remaining) {
+                        ERROR("relocation block outside directory");
+                        return -EINVAL;
+                }
 
                 size = (fixup_block->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
 
@@ -417,6 +583,14 @@ static int fixup_reloc(void *image, IMAGE_NT_HEADERS *nt_hdr)
                                         RVA2VA(image,
                                                fixup_block->VirtualAddress +
                                                offset, uint32_t *);
+
+                                /* The relocation target is written, so it
+                                 * must lie inside the image. */
+                                if (!image_contains(image, image_size, loc,
+                                                    sizeof(uint32_t))) {
+                                        ERROR("relocation target outside image");
+                                        return -EINVAL;
+                                }
                                 addr = RVA2VA(image, (*loc - base), uint32_t);
                                 *loc = addr;
                         }
@@ -428,6 +602,12 @@ static int fixup_reloc(void *image, IMAGE_NT_HEADERS *nt_hdr)
                                         RVA2VA(image,
                                                fixup_block->VirtualAddress +
                                                offset, uint64_t *);
+
+                                if (!image_contains(image, image_size, loc,
+                                                    sizeof(uint64_t))) {
+                                        ERROR("relocation target outside image");
+                                        return -EINVAL;
+                                }
                                 addr = RVA2VA(image, (*loc - base), uint64_t);
                                 DBGLINKER("relocation: *%p (Val:%llX)= %llx",
                                           loc, *loc, addr);
@@ -443,6 +623,7 @@ static int fixup_reloc(void *image, IMAGE_NT_HEADERS *nt_hdr)
                         }
                 }
 
+                remaining -= fixup_block->SizeOfBlock;
                 fixup_block = (IMAGE_BASE_RELOCATION *)
                         ((void *)fixup_block + fixup_block->SizeOfBlock);
         };
@@ -493,6 +674,24 @@ static int fix_pe_image(struct pe_image *pe)
         sections = pe->nt_hdr->FileHeader.NumberOfSections;
         sect_hdr = IMAGE_FIRST_SECTION(pe->nt_hdr);
 
+        /* The section table itself is read from the file mapping, so it
+         * must fit into the file before any of its contents are trusted. */
+        if ((uint64_t)((char *) sect_hdr - (char *) pe->image) +
+            (uint64_t) sections * sizeof(IMAGE_SECTION_HEADER) > pe->size) {
+                ERROR("section table outside file");
+                munmap(image, image_size + getpagesize());
+                return -EINVAL;
+        }
+
+        /* The header copy size is the start of the first section; both its
+         * source in the file and its destination in the image must fit. */
+        if ((uint64_t) sect_hdr->PointerToRawData > pe->size ||
+            sect_hdr->PointerToRawData > (uint32_t) image_size) {
+                ERROR("header size outside file or image");
+                munmap(image, image_size + getpagesize());
+                return -EINVAL;
+        }
+
         DBGLINKER("copying headers: %u bytes", sect_hdr->PointerToRawData);
 
         memcpy(image, pe->image, sect_hdr->PointerToRawData);
@@ -502,9 +701,18 @@ static int fix_pe_image(struct pe_image *pe)
                 DBGLINKER("Copy section %s from %x to %x",
                           sect_hdr->Name, sect_hdr->PointerToRawData,
                           sect_hdr->VirtualAddress);
-                if (sect_hdr->VirtualAddress+sect_hdr->SizeOfRawData >
-                    image_size) {
+                if ((uint64_t) sect_hdr->VirtualAddress +
+                    sect_hdr->SizeOfRawData > (uint32_t) image_size) {
                         ERROR("Invalid section %s in driver", sect_hdr->Name);
+                        munmap(image, image_size + getpagesize());
+                        return -EINVAL;
+                }
+
+                /* The raw bytes are read from the file mapping; a corrupt
+                 * or truncated file must not be read past its end. */
+                if ((uint64_t) sect_hdr->PointerToRawData +
+                    sect_hdr->SizeOfRawData > pe->size) {
+                        ERROR("section %s raw data outside file", sect_hdr->Name);
                         munmap(image, image_size + getpagesize());
                         return -EINVAL;
                 }
@@ -516,10 +724,11 @@ static int fix_pe_image(struct pe_image *pe)
         }
 
         // If the original is still there, clean it up.
-        munmap(pe->image, pe->size);
+        munmap(pe->image, pe->map_size ? pe->map_size : pe->size);
 
         pe->image = image;
         pe->size = image_size;
+        pe->map_size = image_size + getpagesize();
 
         /* Update our internal pointers */
         pe->nt_hdr = (IMAGE_NT_HEADERS *)
@@ -564,8 +773,33 @@ int link_pe_images(struct pe_image *pe_image, unsigned short n)
                         return -EINVAL;
                 }
 
+                /* The initial mapping is the raw file contents. */
+                if (!pe->map_size)
+                        pe->map_size = pe->size;
+
+                /* e_lfanew comes from the file, so the whole NT header
+                 * structure must be inside the mapping before any of its
+                 * fields are read. The optional header size is part of the
+                 * image format and exact for every linker produced image;
+                 * the section table location depends on it, so anything
+                 * else is rejected rather than parsed at a guessed offset. */
+                if (dos_hdr->e_magic != IMAGE_DOS_SIGNATURE ||
+                    (uint64_t) dos_hdr->e_lfanew + sizeof(IMAGE_NT_HEADERS) >
+                        pe->size) {
+                        TRACE1("NT headers outside image");
+                        return -EINVAL;
+                }
+
                 pe->nt_hdr =
                         (IMAGE_NT_HEADERS *)(pe->image + dos_hdr->e_lfanew);
+
+                if (pe->nt_hdr->FileHeader.SizeOfOptionalHeader !=
+                    sizeof(pe->nt_hdr->OptionalHeader)) {
+                        TRACE1("unexpected optional header size: %u",
+                               pe->nt_hdr->FileHeader.SizeOfOptionalHeader);
+                        return -EINVAL;
+                }
+
                 pe->opt_hdr = &pe->nt_hdr->OptionalHeader;
 
                 pe->type = check_nt_hdr(pe->nt_hdr);
@@ -603,7 +837,10 @@ int link_pe_images(struct pe_image *pe_image, unsigned short n)
                 //       pe->opt_hdr->AddressOfEntryPoint);
 
                 // Check if there were enough data directories for a TLS section.
-                if (pe->opt_hdr->NumberOfRvaAndSizes >= IMAGE_DIRECTORY_ENTRY_TLS) {
+                // Entry TLS is index 9, so it only exists when there are more
+                // than 9 entries, and images without TLS leave it zeroed.
+                if (pe->opt_hdr->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS &&
+                    pe->opt_hdr->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress) {
                     // Normally, we would be expected to allocate a TLS slot,
                     // place the number into *TlsData->AddressOfIndex, and make
                     // it a pointer to RawData, and then process the callbacks.
@@ -689,8 +926,12 @@ error:
     if (fd >= 0)
         close(fd);
 
-    if (image != MAP_FAILED)
-        munmap(image, buf.st_size);
+    /* *image is the mapping, image is only the address of the caller's
+     * output variable; unmapping the latter corrupts the caller's stack.
+     * *size is zero unless the mapping succeeded, so this is a no-op on
+     * early failures. */
+    if (*image != MAP_FAILED)
+        munmap(*image, *size);
 
     return false;
 }
@@ -703,7 +944,8 @@ bool pe_unload_library(struct pe_image pe)
     if (image_is_linked && pe.image != linked_image.image)
         return false;
 
-    if (munmap(mapped->image, mapped->size) != 0)
+    if (munmap(mapped->image,
+               mapped->map_size ? mapped->map_size : mapped->size) != 0)
         return false;
 
     if (image_is_linked) {

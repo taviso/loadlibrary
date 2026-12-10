@@ -51,6 +51,9 @@ struct pe_image {
     BOOL WINAPI (*entry)(PVOID hinstDLL, DWORD fdwReason, PVOID lpvReserved);
     void *image;
     size_t size;
+    /* Length of the current mapping of image; differs from size once the
+     * image has been expanded in memory, and is what munmap needs. */
+    size_t map_size;
     int type;
 
     IMAGE_NT_HEADERS *nt_hdr;
